@@ -1,11 +1,11 @@
 //! The browser in a harness with die-vim, on made-up notes in a temporary directory: the layout
-//! and the order, the fuzzy filter, the keys in and out of search, opening a note, quitting, and
-//! a missing directory.
+//! and the order, the fuzzy filter, the keys in and out of search, opening a note, making one
+//! from the `<new-file>` row, quitting, and a missing directory.
 
 use die_test_cap as _;
 
 use die_core::{Args, BufferId, Harness};
-use die_scribble::{BUFFER, Options, Scribble, faces};
+use die_scribble::{BUFFER, NEW_FILE_FACE, Options, Scribble, faces};
 use die_vim::Vim;
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -109,6 +109,11 @@ fn row(name: &str, updated: &str) -> String {
     format!("{name:<42} {updated}")
 }
 
+/// The row that makes a note named by `query`.
+fn new_file(query: &str) -> String {
+    format!("<new-file> {query}").trim_end().to_string()
+}
+
 #[test]
 fn it_draws_the_title_the_search_line_the_columns_and_the_notes_newest_first() {
     let notes = four("layout");
@@ -170,18 +175,22 @@ fn typing_filters_by_a_fuzzy_name_and_backspace_takes_it_back() {
         rows(&mut h),
         [
             row("groceries", "5 minutes ago"),
-            row("rust ideas", "3 hours ago")
+            row("rust ideas", "3 hours ago"),
+            new_file("RI"),
         ],
-        "r..i in order, whatever the case"
+        "r..i in order, whatever the case, then a new note"
     );
     keys(&mut h, "d");
-    assert_eq!(rows(&mut h), [row("rust ideas", "3 hours ago")]);
+    assert_eq!(
+        rows(&mut h),
+        [row("rust ideas", "3 hours ago"), new_file("RId")]
+    );
     keys(&mut h, "zq");
-    assert_eq!(rows(&mut h), ["No results"]);
-    assert_eq!(selected(&mut h, buf), "");
+    assert_eq!(rows(&mut h), [new_file("RIdzq")], "no note matches");
+    assert_eq!(selected(&mut h, buf), new_file("RIdzq"));
     keys(&mut h, "<BS><BS><BS><BS>");
     assert_eq!(lines(&mut h)[2].trim_end(), "R");
-    assert_eq!(rows(&mut h).len(), 2, "r alone: meeting notes has none");
+    assert_eq!(rows(&mut h).len(), 3, "r alone: meeting notes has none");
 }
 
 #[test]
@@ -207,19 +216,15 @@ fn search_and_normal_keys_move_and_esc_and_c_g_keep_the_query() {
     assert!(!search(&mut h), "not searching");
     assert_eq!(
         rows(&mut h).len(),
-        3,
-        "groceries, meeting notes, rust ideas"
+        4,
+        "groceries, meeting notes, rust ideas, and <new-file> e"
     );
 
     // Out of search: j, k, Down, Up, C-n and C-p move, and stop at the ends.
     keys(&mut h, "jj");
     assert_eq!(selected(&mut h, buf), row("rust ideas", "3 hours ago"));
     keys(&mut h, "j<Down><C-n>");
-    assert_eq!(
-        selected(&mut h, buf),
-        row("rust ideas", "3 hours ago"),
-        "the last"
-    );
+    assert_eq!(selected(&mut h, buf), new_file("e"), "the last");
     keys(&mut h, "k<Up><C-p>k");
     assert_eq!(
         selected(&mut h, buf),
@@ -233,12 +238,15 @@ fn search_and_normal_keys_move_and_esc_and_c_g_keep_the_query() {
     keys(&mut h, "/r");
     assert!(search(&mut h));
     assert_eq!(lines(&mut h)[2].trim_end(), "er");
-    assert_eq!(rows(&mut h), [row("groceries", "5 minutes ago")]);
+    assert_eq!(
+        rows(&mut h),
+        [row("groceries", "5 minutes ago"), new_file("er")]
+    );
     keys(&mut h, "<C-g>");
     assert!(!search(&mut h));
     assert_eq!(lines(&mut h)[2].trim_end(), "er");
     keys(&mut h, "j");
-    assert_eq!(selected(&mut h, buf), row("groceries", "5 minutes ago"));
+    assert_eq!(selected(&mut h, buf), new_file("er"));
 }
 
 #[test]
@@ -264,12 +272,123 @@ fn ret_opens_the_selected_note_as_a_file_in_this_window_and_closes_the_browser()
 }
 
 #[test]
+fn a_query_puts_a_new_file_row_under_the_notes_in_italic_shadow_until_it_is_selected() {
+    let notes = four("new-row");
+    let (mut h, _) = harness(notes.0.clone());
+    let buf = scribble(&mut h);
+    assert!(
+        !rows(&mut h).iter().any(|r| r.starts_with("<new-file>")),
+        "no query, no row"
+    );
+    keys(&mut h, "gro");
+    assert_eq!(
+        rows(&mut h),
+        [row("groceries", "5 minutes ago"), new_file("gro")]
+    );
+    let face = |h: &mut Harness, face: &str| {
+        let faces = faces(h, buf).unwrap();
+        let on = faces.iter().filter(|(_, f)| *f == face);
+        on.map(|(t, _)| t.trim_end().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(face(&mut h, NEW_FILE_FACE), [new_file("gro")]);
+    keys(&mut h, "<Down>");
+    assert_eq!(selected(&mut h, buf), new_file("gro"));
+    assert!(face(&mut h, NEW_FILE_FACE).is_empty(), "highlight instead");
+    keys(&mut h, "<Down>");
+    assert_eq!(selected(&mut h, buf), new_file("gro"), "the last row");
+    keys(&mut h, "<BS><BS><BS>");
+    assert_eq!(rows(&mut h).len(), 4, "the query gone, the row too");
+}
+
+#[test]
+fn ret_on_the_new_file_row_opens_a_new_note_named_by_the_query_that_a_save_makes() {
+    let notes = four("new");
+    let (mut h, _) = harness(notes.0.clone());
+    scribble(&mut h);
+    keys(&mut h, "<Space>shopping<Space>list<Space>");
+    assert_eq!(
+        rows(&mut h),
+        [new_file(" shopping list")],
+        "nothing matches"
+    );
+    keys(&mut h, "<CR>");
+    assert_eq!(h.find_buffer(BUFFER), None, "the browser is gone");
+    let note = h.focused_buffer().unwrap();
+    let path = notes.0.join("shopping list.md");
+    assert_eq!(
+        h.file(note).unwrap().path,
+        path,
+        "named by the query, trimmed"
+    );
+    assert_eq!(h.text(note).unwrap().rope().to_string(), "");
+    assert!(!path.exists(), "made when it's saved");
+    let s = h.text(note).unwrap().settings();
+    assert!(!s.read_only && s.cursor_visible, "an ordinary file");
+    assert_eq!(h.window_list().len(), 1);
+
+    keys(&mut h, "imilk<Esc>:w<CR>");
+    assert!(fs::read_to_string(&path).unwrap().starts_with("milk"));
+    scribble(&mut h);
+    assert_eq!(
+        rows(&mut h)[0],
+        row("shopping list", "just now"),
+        "a note now"
+    );
+
+    // A query naming a note that's there opens it as it is.
+    keys(&mut h, "groceries<Down><CR>");
+    let note = h.focused_buffer().unwrap();
+    assert_eq!(h.file(note).unwrap().path, notes.0.join("groceries.md"));
+    assert_eq!(h.text(note).unwrap().rope().to_string(), "# Groceries\n");
+}
+
+#[test]
+fn a_new_note_in_a_missing_directory_makes_the_directory() {
+    let notes = Notes::new("new-dir");
+    let dir = notes.0.join("missing/deeper");
+    let (mut h, _) = harness(dir.clone());
+    scribble(&mut h);
+    keys(&mut h, "first<CR>");
+    assert!(dir.is_dir());
+    let note = h.focused_buffer().unwrap();
+    assert_eq!(h.file(note).unwrap().path, dir.join("first.md"));
+    let missing = h.messages.iter().any(|m| m.contains("doesn't exist"));
+    assert!(!missing, "{:?}", h.messages);
+    keys(&mut h, ":w<CR>");
+    assert!(dir.join("first.md").is_file(), "a save can make it");
+}
+
+#[test]
+fn a_blank_name_or_one_the_browser_would_not_list_is_refused_and_the_browser_stays() {
+    let notes = Notes::new("unfit");
+    let (mut h, _) = harness(notes.0.clone());
+    let buf = scribble(&mut h);
+    let refused = |h: &mut Harness, typed: &str, why: &str| {
+        keys(h, typed);
+        let log = h.type_keys("<CR>").unwrap();
+        assert!(log[0].errors.is_empty(), "{:?}", log[0].errors);
+        assert_eq!(h.focused_buffer(), Some(buf), "{typed}: still browsing");
+        assert_eq!(h.messages.last().map(String::as_str), Some(why), "{typed}");
+        keys(h, &"<BS>".repeat(typed.len()));
+    };
+    refused(&mut h, "<Space><Space>", "No note name");
+    refused(&mut h, "a/b", "A note's name can't have a /");
+    refused(&mut h, ".x", "A note's name can't start with .");
+    assert_eq!(fs::read_dir(&notes.0).unwrap().count(), 0, "nothing made");
+}
+
+#[test]
 fn q_quits_back_to_the_buffer_before_and_scribble_again_starts_afresh() {
     let notes = four("quit");
     let (mut h, before) = harness(notes.0.clone());
     let buf = scribble(&mut h);
     keys(&mut h, "q");
-    assert_eq!(rows(&mut h).len(), 1, "q is the query while searching");
+    assert_eq!(
+        rows(&mut h),
+        [new_file("q")],
+        "q is the query while searching"
+    );
     keys(&mut h, "<Esc>q");
     assert_eq!(h.find_buffer(BUFFER), None);
     assert_eq!(h.focused_buffer(), Some(before));

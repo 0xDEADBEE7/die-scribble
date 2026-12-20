@@ -1,7 +1,8 @@
 //! die-scribble: a browser for a directory of markdown notes, as an extension of DIE that depends
 //! on die-core alone. `scribble` shows `*scribble*` in this window: a title, the search line,
 //! the columns and a row per note, newest first, drawn as seek draws scrib.el's browser in Emacs.
-//! Typing filters the notes by name, and `RET` opens the selected one as an ordinary file.
+//! Typing filters the notes by name, and `RET` opens the selected one as an ordinary file. Under
+//! the notes, while there's a query, a `<new-file>` row makes a note named by it, as scrib.el's.
 //!
 //! It's a read-only text buffer with two modes on it: [`MODE`], which holds the browser's state
 //! and its keys, and [`SEARCH_MODE`] over it while the query is typed, whose `<char>` takes every
@@ -24,6 +25,10 @@ pub const MODE: &str = "scribble-browser";
 pub const SEARCH_MODE: &str = "scribble-search";
 /// The search line's face while the query is typed, on `highlight`.
 pub const SEARCH_FACE: &str = "scribble-search";
+/// The `<new-file>` row's face when it isn't selected: `shadow`, in italic.
+pub const NEW_FILE_FACE: &str = "scribble-new-file";
+/// What the row that makes a note starts with, before the query.
+pub const NEW_FILE: &str = "<new-file>";
 /// The notes' extension.
 const EXTENSION: &str = "md";
 /// The NAME column's width; a longer name is cut at one less, with `…`.
@@ -154,11 +159,20 @@ struct Browser {
     selected: usize,
     /// The first row shown.
     scroll: usize,
-    /// The selected note's name, as last drawn.
-    on: Option<String>,
+    /// What the selected row opens, as last drawn.
+    on: Option<Pick>,
     /// The faces of the text drawn last, and its revision.
     spans: Vec<(Range<usize>, &'static str)>,
     drawn: Option<u64>,
+}
+
+/// What `RET` opens.
+#[derive(Clone, Debug, PartialEq)]
+enum Pick {
+    /// A note, by name.
+    Note(String),
+    /// The `<new-file>` row: a note named by the query, trimmed.
+    New(String),
 }
 
 /// Searching: its keys come before the browser's.
@@ -212,17 +226,24 @@ impl Browser {
         let (width, body) = size(ctx, buf);
         let now = SystemTime::now();
         let all = notes(&self.dir);
-        let rows: Vec<&Note> = all
+        let matched: Vec<&Note> = all
             .iter()
             .filter(|n| fuzzy_match(&self.query, &n.name))
             .collect();
+        // While there's a query, the `<new-file>` row comes after the notes it matches.
+        let new_file = !self.query.is_empty();
+        let count = matched.len() + usize::from(new_file);
         let shown = MAX_VISIBLE.min(body.saturating_sub(CHROME).max(1));
-        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        self.selected = self.selected.min(count.saturating_sub(1));
         self.scroll = self.scroll.min(self.selected);
         if self.selected >= self.scroll + shown {
             self.scroll = self.selected + 1 - shown;
         }
-        self.on = rows.get(self.selected).map(|n| n.name.clone());
+        self.on = match matched.get(self.selected) {
+            Some(n) => Some(Pick::Note(n.name.clone())),
+            None if new_file => Some(Pick::New(self.query.trim().to_string())),
+            None => None,
+        };
 
         let rule = "─".repeat(width);
         let title_len = self.title.chars().count();
@@ -238,12 +259,20 @@ impl Browser {
         let columns = format!("{:<NAME_WIDTH$} {}", "NAME", "UPDATED");
         page.line(&columns, Some("bold"));
         page.line(&rule, Some("shadow"));
-        if rows.is_empty() {
+        if count == 0 {
             page.line("No results", Some("shadow"));
         }
-        for (i, note) in rows.iter().enumerate().skip(self.scroll).take(shown) {
-            let line = padded(&row(note, now), width);
-            page.line(&line, (i == self.selected).then_some("highlight"));
+        for i in (self.scroll..count).take(shown) {
+            let (line, face) = match matched.get(i) {
+                Some(note) => (row(note, now), None),
+                None => (format!("{NEW_FILE} {}", self.query), Some(NEW_FILE_FACE)),
+            };
+            let face = if i == self.selected {
+                Some("highlight")
+            } else {
+                face
+            };
+            page.line(&padded(&line, width), face);
         }
 
         let windows: Vec<WindowId> = ctx
@@ -338,13 +367,41 @@ fn change(ctx: &mut Ctx, args: &Args, f: impl FnOnce(&mut Browser, &mut Ctx, Buf
     redraw(ctx, buf)
 }
 
-/// `RET`: open the selected note in this window as a file, and kill the browser.
+/// Why a new note can't be named `name`, if it can't: it's blank, or it wouldn't be a note in the
+/// directory that the browser lists.
+fn unfit(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("No note name")
+    } else if name.contains(std::path::is_separator) {
+        Some("A note's name can't have a /")
+    } else if name.starts_with('.') {
+        Some("A note's name can't start with .")
+    } else {
+        None
+    }
+}
+
+/// `RET`: open the selected note in this window as a file, and kill the browser. On the
+/// `<new-file>` row, the note named by the query: its directory is made, and the file is made
+/// when it's saved, as scrib.el's `find-file`. A note by that name already opens as it is.
 fn open(ctx: &mut Ctx, args: &Args) -> Result {
     let buf = target(ctx, args)?;
     let (dir, on) = ctx.with_mode(buf, |b: &mut Browser, _| (b.dir.clone(), b.on.clone()))?;
-    let Some(name) = on else {
-        ctx.messages.push("No note selected".into());
-        return Ok(());
+    let name = match on {
+        Some(Pick::Note(name)) => name,
+        Some(Pick::New(name)) => {
+            if let Some(why) = unfit(&name) {
+                ctx.messages.push(why.into());
+                return Ok(());
+            }
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| Error::Msg(format!("{}: {e}", dir.display())))?;
+            name
+        }
+        None => {
+            ctx.messages.push("No note selected".into());
+            return Ok(());
+        }
     };
     let note = ctx.open_file(&dir.join(format!("{name}.{EXTENSION}")))?;
     ctx.show(note, ShowIn::Current)?;
@@ -394,7 +451,7 @@ type Keys = &'static [&'static str];
 const COMMANDS: &[(&str, &str, Command, Keys, Keys)] = &[
     (
         "scribble-open",
-        "Open the selected note and close the browser.",
+        "Open the selected note, or make the <new-file> one, and close the browser.",
         open,
         &["<CR>"],
         &[],
@@ -493,9 +550,10 @@ impl Extension for Scribble {
 
     fn register(&mut self, reg: &mut Registry) {
         reg.face(SEARCH_FACE, Some("highlight"), Style::new());
+        reg.face(NEW_FILE_FACE, Some("shadow"), Style::new().italic());
         reg.ext_command(
             "scribble",
-            "Browse your notes: type to search them by name, RET to open one.",
+            "Browse your notes: type to search them by name, RET to open one or make a new one.",
             Scribble::show,
         );
         for (name, doc, f, _, _) in COMMANDS {

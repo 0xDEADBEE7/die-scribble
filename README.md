@@ -7,13 +7,15 @@ one by name and open it.
 - A row per `.md` file in `~/.config/scribble/`, newest first, with how long ago it changed.
 - Typing filters by name, fuzzily: the letters in order, whatever the case.
 - `RET` opens the selected note as an ordinary file, in place of the browser.
+- While there's a query, a `<new-file>` row under the notes makes a note named by it, as
+  scrib.el's does.
 - An extension of its own: it depends on die-core only.
 
 | Key | What it does |
 |---|---|
 | any character, `Backspace` | Edit the query, while searching |
 | `Up` `Down`, and `j` `k` `C-n` `C-p` out of search | Move |
-| `RET` | Open the selected note |
+| `RET` | Open the selected note, or make the `<new-file>` one |
 | `Esc`, `C-g` | Stop searching, keeping the query |
 | `/` | Search again |
 | `q` | Close the browser |
